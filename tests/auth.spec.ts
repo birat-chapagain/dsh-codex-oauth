@@ -4,11 +4,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AuthInteraction, AuthPrompt } from '@earendil-works/pi-ai'
 import { FileCredentialStore } from '../src/store.js'
-import { answerMethodPrompt, login, logout, status } from '../src/auth.js'
+import { answerMethodPrompt, login, logout, openUrlInBrowser, status } from '../src/auth.js'
 
+const fakeSpawn = vi.hoisted(() => vi.fn())
 const fakeLogin = vi.hoisted(() => vi.fn())
 const fakeSetProvider = vi.hoisted(() => vi.fn())
 const hoistedStore = vi.hoisted<{ store: FileCredentialStore | undefined }>(() => ({ store: undefined }))
+
+vi.mock('node:child_process', () => ({ spawn: fakeSpawn }))
 
 vi.mock('@earendil-works/pi-ai', () => ({
   createModels: (options: { credentials: FileCredentialStore }) => {
@@ -66,6 +69,7 @@ describe('login', () => {
     root = await mkdtemp(join(tmpdir(), 'dsh-codex-auth-'))
     store = new FileCredentialStore(join(root, 'codex-oauth.json'))
     vi.clearAllMocks()
+    fakeSpawn.mockReset()
   })
 
   afterEach(async () => {
@@ -113,6 +117,25 @@ describe('login', () => {
     await expect(store.read('openai-codex')).resolves.toEqual(oauthCredential)
   })
 
+  it('contains a missing browser opener and reports the failure', async () => {
+    let errorListener: ((error: Error) => void) | undefined
+    const unref = vi.fn()
+    fakeSpawn.mockReturnValue({
+      once: (event: string, listener: (error: Error) => void) => {
+        if (event === 'error') errorListener = listener
+      },
+      unref,
+    } as never)
+    const lines: string[] = []
+
+    openUrlInBrowser('https://chatgpt.com/login', { line: (text: string) => lines.push(text) })
+    errorListener?.(new Error('spawn xdg-open ENOENT'))
+
+    expect(unref).toHaveBeenCalledOnce()
+    expect(lines).toEqual([expect.stringContaining('could not open the browser automatically')])
+    expect(lines[0]).toContain('ENOENT')
+  })
+
   it('does not open the browser when openBrowser is false', async () => {
     fakeLogin.mockImplementation(async (_providerId: string, _type: string, interaction: AuthInteraction) => {
       interaction.notify({ type: 'auth_url', url: 'https://chatgpt.com/backend-api/auth' })
@@ -144,6 +167,30 @@ describe('login', () => {
     })
     controller.abort()
     await expect(manual).resolves.toBe('')
+  })
+
+  it('cancels a pending manual-code prompt with the whole login', async () => {
+    const controller = new AbortController()
+    const promptController = new AbortController()
+    fakeLogin.mockImplementation(async (_providerId: string, _type: string, interaction: AuthInteraction) => {
+      await interaction.prompt({
+        type: 'manual_code',
+        message: 'paste code',
+        signal: promptController.signal,
+      })
+      return oauthCredential
+    })
+
+    const attempt = login({
+      store,
+      method: 'browser',
+      openBrowser: false,
+      signal: controller.signal,
+      reporter: { line: () => {} },
+    })
+    controller.abort(new Error('cancelled by caller'))
+
+    await expect(attempt).rejects.toThrow('cancelled by caller')
   })
 
   it('rejects unsupported prompt kinds loudly', async () => {

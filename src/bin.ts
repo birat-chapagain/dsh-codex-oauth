@@ -100,16 +100,22 @@ function parse(argv: readonly string[]): Options {
 /**
  * Run the profile install through the product CLI: the `dsh` binary when it
  * is on PATH, otherwise `npx @deepseek-ai/dsh`. stdio is inherited so pnpm's
- * interactive output reaches the user.
+ * interactive output reaches the user. The selected Harness home is explicit
+ * in the child environment so approvals and installation target one profile.
+ * @param profile - profile to initialize and modify.
+ * @param home - Harness home that owns the profile.
  * @returns the child exit code.
  */
-function runPluginAdd(profile: string): number {
+function runPluginAdd(profile: string, home: string): number {
   const found = spawnSync('sh', ['-c', 'command -v dsh'], { stdio: 'ignore' })
   const args = found.status === 0
     ? ['dsh', 'plugin', '--profile', profile, 'add', INSTALL_SPEC]
     : ['npx', '--yes', '@deepseek-ai/dsh', 'plugin', '--profile', profile, 'add', INSTALL_SPEC]
   const [command, ...rest] = args
-  const result = spawnSync(command!, rest, { stdio: 'inherit' })
+  const result = spawnSync(command!, rest, {
+    stdio: 'inherit',
+    env: { ...process.env, DSH_HOME: home },
+  })
   return result.status ?? 1
 }
 
@@ -118,12 +124,12 @@ async function install(options: Options): Promise<void> {
   const workspaceFile = profileWorkspaceFile(options.home, options.profile)
   if (options.dryRun) {
     console.log(`dry run: would ensure build approvals in ${workspaceFile}`)
-    console.log(`dry run: would run: dsh plugin --profile ${options.profile} add ${INSTALL_SPEC}`)
+    console.log(`dry run: would run with DSH_HOME=${options.home}: dsh plugin --profile ${options.profile} add ${INSTALL_SPEC}`)
     return
   }
   const step = await ensureAllowBuilds(workspaceFile)
   console.log(`✔ ${step.text}`)
-  const code = runPluginAdd(options.profile)
+  const code = runPluginAdd(options.profile, options.home)
   if (code !== 0) {
     process.exit(code)
   }

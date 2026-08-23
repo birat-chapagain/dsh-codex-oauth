@@ -9,6 +9,7 @@
 
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai'
 import type { Api, Model, Models, ThinkingLevel } from '@earendil-works/pi-ai'
+import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import {
   attributionHeaders,
   contentHasImage,
@@ -31,6 +32,8 @@ import { toCodexContext, toStreamChunks } from './convert.js'
 export interface CodexStreamOptions {
   transport: 'sse' | 'websocket' | 'websocket-cached' | 'auto'
   cacheRetention: 'none' | 'short' | 'long'
+  /** Maximum interval with no provider stream event while a read is pending. */
+  streamIdleTimeoutMs: number
 }
 
 /**
@@ -75,7 +78,7 @@ export class CodexAdapter extends LlmAdapter {
       provider,
       id: model.id,
       name: model.name,
-      inputModalities: [...model.input],
+      inputModalities: ['text' as const],
     })))
   }
 
@@ -90,7 +93,7 @@ export class CodexAdapter extends LlmAdapter {
         provider,
         id: model,
         name: resolved.name,
-        inputModalities: [...resolved.input],
+        inputModalities: ['text' as const],
         context: { contextWindow: resolved.contextWindow },
         ...levels.length === 0 ? {} : {
           reasoning: {
@@ -117,18 +120,61 @@ export class CodexAdapter extends LlmAdapter {
       throw new LlmError('dsh-codex-oauth does not support image input', 'UNSUPPORTED_CONTENT')
     }
     const reasoning = resolveReasoningLevel(model, options.reasoningEffort)
-    const context = toCodexContext(options)
-    const events = this.models.streamSimple(model, context, {
-      ...this.streamOptions,
-      // One adapter call is one SDK attempt; the agent recovery layer owns retries.
-      maxRetries: 0,
-      ...reasoning === undefined ? {} : { reasoning },
-      ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
-      ...options.temperature === undefined ? {} : { temperature: options.temperature },
-      ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
-      signal: options.signal,
-      headers: attributionHeaders(),
-    })
-    yield * toStreamChunks(events, model.contextWindow)
+    const consumer = new AbortController()
+    const upstream = options.signal === undefined
+      ? consumer.signal
+      : AbortSignal.any([options.signal, consumer.signal])
+    const streamIdleTimeoutMs = this.streamOptions.streamIdleTimeoutMs
+    const watchdog = idleWatchdog(upstream, streamIdleTimeoutMs, 'LLM_STREAM_IDLE_TIMEOUT')
+
+    try {
+      const context = toCodexContext(options)
+      const events = this.models.streamSimple(model, context, {
+        transport: this.streamOptions.transport,
+        cacheRetention: this.streamOptions.cacheRetention,
+        // One adapter call is one SDK attempt; the agent recovery layer owns retries.
+        maxRetries: 0,
+        ...reasoning === undefined ? {} : { reasoning },
+        ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
+        ...options.temperature === undefined ? {} : { temperature: options.temperature },
+        ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
+        signal: watchdog.signal,
+        headers: attributionHeaders(),
+      })
+      const iterator = toStreamChunks(events, model.contextWindow)[Symbol.asyncIterator]()
+      let exhausted = false
+      try {
+        for (;;) {
+          const result = await watchdog.next(iterator)
+          const timeout = timeoutOf(watchdog.signal, 'LLM_STREAM_IDLE_TIMEOUT')
+          if (timeout !== undefined) throw timeout
+          if (result.done) {
+            exhausted = true
+            return
+          }
+          yield result.value
+        }
+      } finally {
+        if (!exhausted) {
+          consumer.abort('Codex stream consumer stopped')
+          try {
+            await iterator.return(undefined)
+          } catch (_abortedSdkTeardown) {
+            // The stable signal already owns SDK termination; return-time abort cannot add an outcome.
+          }
+        }
+      }
+    } catch (error: unknown) {
+      if (timeoutOf(watchdog.signal, 'LLM_STREAM_IDLE_TIMEOUT') !== undefined) {
+        throw new LlmError(`Codex stream idle timeout after ${streamIdleTimeoutMs}ms`, 'TIMEOUT', { cause: error })
+      }
+      if (options.signal?.aborted) {
+        throw new LlmError('Codex request aborted by caller', 'ABORTED', { cause: error })
+      }
+      throw error
+    } finally {
+      consumer.abort('Codex stream consumer stopped')
+      watchdog[Symbol.dispose]()
+    }
   }
 }

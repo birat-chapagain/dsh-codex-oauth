@@ -8,11 +8,10 @@
  * package spec.
  *
  * pnpm 11 reads these approvals from an `allowBuilds` map; pnpm 10 read the
- * equivalent `onlyBuiltDependencies` list, so the installer writes both and
- * keeps them in sync. The edit is a normalization, not a blind append: it
- * also repairs the common failure where pnpm's suggested snippet was pasted
- * verbatim with its `set this to true or false` placeholders, which pnpm
- * treats as a denial.
+ * equivalent `onlyBuiltDependencies` list, so the installer writes both for
+ * the two required packages. Unrelated map entries retain their exact values:
+ * an explicit denial must never become permission to run a lifecycle script.
+ * The edit also repairs pnpm's placeholder values for the required packages.
  *
  * @module dsh-codex-oauth/install
  */
@@ -36,7 +35,7 @@ export const DEFAULT_PROFILE = 'web'
  * release instead of `latest/download` so a previously fetched URL can never
  * serve a stale CDN copy of the installer itself.
  */
-export const INSTALL_SPEC = 'https://github.com/birat-chapagain/dsh-codex-oauth/releases/download/v0.1.5/dsh-codex-oauth.tgz'
+export const INSTALL_SPEC = 'https://github.com/birat-chapagain/dsh-codex-oauth/releases/download/v0.1.6/dsh-codex-oauth.tgz'
 
 /** One planned or performed installer action, for display and dry runs. */
 export interface InstallStep {
@@ -68,11 +67,10 @@ function stringItems(node: unknown): string[] {
 }
 
 /**
- * The package names an `allowBuilds` node approves, whatever its form: a map
- * contributes its keys (values are rewritten to `true` below), a list its
- * items, and a missing node none. Returns undefined when the node is present
- * but neither a map nor a list, so the caller can fail loud instead of
- * silently discarding an unusable setting.
+ * The package names one `allowBuilds` node currently approves. A sequence
+ * approves every string item. A map approves only entries whose value is the
+ * boolean `true`; false and placeholder values remain denials. Returns
+ * undefined for an unusable node so the caller fails without rewriting it.
  * @param allow - the `allowBuilds` node, or undefined when absent.
  * @returns the approved names, or undefined for an unusable node.
  */
@@ -82,7 +80,12 @@ function approvedNames(allow: unknown): string[] | undefined {
   if (!isMap(allow)) return undefined
   const names: string[] = []
   for (const pair of allow.items) {
-    if (isScalar(pair.key) && typeof pair.key.value === 'string') names.push(pair.key.value)
+    if (isScalar(pair.key)
+      && typeof pair.key.value === 'string'
+      && isScalar(pair.value)
+      && pair.value.value === true) {
+      names.push(pair.key.value)
+    }
   }
   return names
 }
@@ -95,10 +98,9 @@ function normalized(text: string): string {
 /**
  * Ensure the profile's `pnpm-workspace.yaml` approves every
  * {@link ALLOW_BUILDS} package. Creates the file with dsh's profile template
- * when missing, otherwise preserves every unrelated key and comment while
- * normalizing the two approval keys: `allowBuilds` becomes a sorted map with
- * `true` values (list form, placeholder text, and explicit `false` values
- * are repaired), and `onlyBuiltDependencies` becomes the matching sorted list.
+ * when missing, otherwise preserves every unrelated key, value, and comment.
+ * Required entries become `true`; a legacy list becomes a map; and
+ * `onlyBuiltDependencies` receives the required and already-approved names.
  * @param workspaceFile - absolute path to the profile's pnpm-workspace.yaml.
  * @returns the step describing what happened.
  */
@@ -135,7 +137,11 @@ export async function ensureAllowBuilds(workspaceFile: string): Promise<InstallS
   })
   const before = normalized(String(doc))
   const sorted = [...approved].sort()
-  doc.set('allowBuilds', doc.createNode(Object.fromEntries(sorted.map(name => [name, true]))))
+  if (isMap(allow)) {
+    for (const name of wanted) doc.setIn(['allowBuilds', name], true)
+  } else {
+    doc.set('allowBuilds', doc.createNode(Object.fromEntries(sorted.map(name => [name, true]))))
+  }
   doc.set('onlyBuiltDependencies', doc.createNode(sorted))
   const after = normalized(String(doc))
   if (after === before) {

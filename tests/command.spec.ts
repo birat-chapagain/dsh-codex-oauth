@@ -82,12 +82,20 @@ describe('codex command', () => {
     })
   })
 
-  it('runs the device login for login device', async () => {
-    fakeLogin.mockImplementation(async (_provider: string, _type: string, _interaction: AuthInteraction) => oauthCredential)
+  it('directs device login to the progressive CLI without starting OAuth', async () => {
     await expect(invoke('login device')).resolves.toEqual({
-      kind: 'success',
-      text: expect.stringContaining('login complete'),
+      kind: 'error',
+      text: expect.stringContaining('dsh-codex-oauth login --method device'),
     })
+    expect(fakeLogin).not.toHaveBeenCalled()
+  })
+
+  it('rejects unknown login options without starting OAuth', async () => {
+    await expect(invoke('login other')).resolves.toEqual({
+      kind: 'error',
+      text: expect.stringContaining('Unknown /codex login option "other"'),
+    })
+    expect(fakeLogin).not.toHaveBeenCalled()
   })
 
   it('reports an unknown subcommand as an error result', async () => {

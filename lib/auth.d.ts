@@ -32,7 +32,7 @@ export interface LoginOptions {
     signal?: AbortSignal;
     reporter: LoginReporter;
 }
-/** Open `url` in the desktop browser, detached from this process. */
+/** Open `url` in the desktop browser, containing both synchronous and emitted spawn failures. */
 export declare function openUrlInBrowser(url: string, reporter?: LoginReporter): void;
 /**
  * Answer one login-method prompt from the configured method, tolerating
@@ -52,7 +52,8 @@ export declare function answerMethodPrompt(prompt: Extract<AuthPrompt, {
  * in a single-shot command plane can collect a pasted code interactively. The
  * callback server wins when the user completes the browser login; a prompt
  * whose signal fires without a callback resolves empty and the flow fails
- * with its own error, which the caller reports.
+ * with its own error. Cancelling the whole login rejects the pending prompt so
+ * pi-ai can close its callback server instead of leaving detached work behind.
  *
  * @param options - store, method, and reporter for this login.
  * @returns the credential, for the caller to summarize.

@@ -13,6 +13,8 @@ import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelIn
 export interface CodexStreamOptions {
     transport: 'sse' | 'websocket' | 'websocket-cached' | 'auto';
     cacheRetention: 'none' | 'short' | 'long';
+    /** Maximum interval with no provider stream event while a read is pending. */
+    streamIdleTimeoutMs: number;
 }
 /**
  * One route of the Codex provider, serving the models pi-ai's Codex catalog

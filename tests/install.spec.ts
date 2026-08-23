@@ -4,7 +4,7 @@
  */
 
 import { execFile } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -62,7 +62,7 @@ describe('ensureAllowBuilds', () => {
     expect(step.changed).toBe(true)
     expect(step.text).toContain('corrected')
     const text = await readFile(file, 'utf8')
-    expect(text).toContain('  "@google/genai": true')
+    expect(text).toMatch(/  ['"]@google\/genai['"]: true/u)
     expect(text).toContain('  protobufjs: true')
     expect(text).not.toContain('set this to true or false')
   })
@@ -97,6 +97,16 @@ describe('ensureAllowBuilds', () => {
     expect(text).toContain('  protobufjs: true')
   })
 
+  it('preserves an unrelated explicit build-script denial', async () => {
+    const file = profileWorkspaceFile(root, 'web')
+    await writeFixture(file, 'allowBuilds:\n  untrusted-package: false\n', 'utf8')
+    await ensureAllowBuilds(file)
+    const text = await readFile(file, 'utf8')
+    expect(text).toContain('  untrusted-package: false')
+    expect(text).not.toContain('  untrusted-package: true')
+    expect(text).not.toContain('  - untrusted-package')
+  })
+
   it('is a no-op when the approvals are already correct', async () => {
     const file = profileWorkspaceFile(root, 'web')
     await writeFixture(file, APPROVALS, 'utf8')
@@ -112,8 +122,8 @@ describe('ensureAllowBuilds', () => {
   })
 })
 
-describe('install --dry-run bin', () => {
-  it('prints the planned steps without spawning dsh or writing files', async () => {
+describe('install bin', () => {
+  it('prints dry-run steps without spawning dsh or writing files', async () => {
     const home = join(root, 'home')
     const { stdout, stderr } = await exec(process.execPath, [
       join(process.cwd(), 'lib', 'bin.js'),
@@ -121,7 +131,31 @@ describe('install --dry-run bin', () => {
     ])
     expect(stderr).toBe('')
     expect(stdout).toContain('dry run: would ensure build approvals')
-    expect(stdout).toContain('dry run: would run: dsh plugin --profile web add')
+    expect(stdout).toContain('dsh plugin --profile web add')
     await expect(readFile(profileWorkspaceFile(home, 'web'), 'utf8')).rejects.toThrow()
+  })
+
+  it.skipIf(process.platform === 'win32')('passes --home to the dsh child through DSH_HOME', async () => {
+    const home = join(root, 'selected-home')
+    const binDir = join(root, 'bin')
+    const capturedHome = join(root, 'captured-home')
+    const fakeDsh = join(binDir, 'dsh')
+    await mkdir(binDir)
+    await writeFile(fakeDsh, '#!/bin/sh\nprintf "%s" "$DSH_HOME" > "$CAPTURED_HOME"\n', 'utf8')
+    await chmod(fakeDsh, 0o755)
+
+    const { stderr } = await exec(process.execPath, [
+      join(process.cwd(), 'lib', 'bin.js'),
+      'install', '--home', home, '--profile', 'web',
+    ], {
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH ?? ''}`,
+        CAPTURED_HOME: capturedHome,
+      },
+    })
+
+    expect(stderr).toBe('')
+    expect(await readFile(capturedHome, 'utf8')).toBe(home)
   })
 })

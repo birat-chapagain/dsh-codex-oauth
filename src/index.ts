@@ -16,6 +16,7 @@ import Schema from '@deepseek-ai/schemastery'
 import { createModels } from '@earendil-works/pi-ai'
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { CodexAdapter } from './adapter.js'
 import { codexCommand } from './command.js'
 import { FileCredentialStore } from './store.js'
@@ -24,6 +25,9 @@ export const name = 'dsh-codex-oauth'
 
 /** The LLM seam is the one required service; the adapter works in every composition. */
 export const inject = ['llm']
+
+/** Default maximum interval without a Codex stream event while a read is pending. */
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000
 
 export interface Config {
   /** Provider route this adapter registers (the id models and sessions name). */
@@ -39,6 +43,8 @@ export interface Config {
   transport: 'sse' | 'websocket' | 'websocket-cached' | 'auto'
   /** Prompt-cache retention preference for session-cached Codex requests. */
   cacheRetention: 'none' | 'short' | 'long'
+  /** Maximum interval with no provider stream event while a read is pending. */
+  streamIdleTimeoutMs: number
 }
 
 export const Config: Schema<Config> = Schema.object({
@@ -46,6 +52,10 @@ export const Config: Schema<Config> = Schema.object({
   storePath: Schema.string(),
   transport: Schema.union(['sse', 'websocket', 'websocket-cached', 'auto']).default('sse'),
   cacheRetention: Schema.union(['none', 'short', 'long']).default('long'),
+  streamIdleTimeoutMs: Schema.number()
+    .min(Number.MIN_VALUE)
+    .max(MAX_TIMER_DELAY_MS)
+    .default(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
 })
 
 export function apply(ctx: Context, config: Config): void {
@@ -55,6 +65,7 @@ export function apply(ctx: Context, config: Config): void {
   const adapter = new CodexAdapter(models, config.provider, {
     transport: config.transport,
     cacheRetention: config.cacheRetention,
+    streamIdleTimeoutMs: config.streamIdleTimeoutMs,
   })
 
   // Registrations are effects: HMR and fiber teardown unwind both.

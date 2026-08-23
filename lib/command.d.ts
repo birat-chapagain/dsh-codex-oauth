@@ -1,13 +1,12 @@
 /**
- * The `/codex` human command: `login` (browser flow), `login device`
- * (headless flow), `logout`, and `status`. Registered only when the
- * composition mounts the commands service (the shipped base bundle does).
+ * The `/codex` human command provides browser `login`, `logout`, and `status`.
+ * Registered only when the composition mounts the commands service (the
+ * shipped base bundle does).
  *
- * The command plane renders one result per command, so the login runs to
- * completion and returns its full transcript; the `auth_url` device-code
- * flows render their instructions through pi-ai's notify events. Users on
- * machines without a browser prefer the `dsh-codex-oauth` CLI bin, which
- * prints progress as it happens.
+ * The command plane renders one result only after its handler completes, so it
+ * cannot conduct device login: the user must see the code while authentication
+ * is still pending. Device login therefore returns immediate CLI guidance;
+ * the CLI bin prints provider progress as it arrives.
  *
  * @module dsh-codex-oauth/command
  */

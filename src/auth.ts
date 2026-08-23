@@ -41,17 +41,27 @@ export interface LoginOptions {
   reporter: LoginReporter
 }
 
-/** Open `url` in the desktop browser, detached from this process. */
+/** Describe a browser-opener failure without hiding the manual URL printed by the caller. */
+function reportOpenFailure(reporter: LoginReporter | undefined, error: unknown): void {
+  const detail = error instanceof Error ? error.message : String(error)
+  reporter?.line(`dsh-codex-oauth: could not open the browser automatically: ${detail}`)
+}
+
+/** Open `url` in the desktop browser, containing both synchronous and emitted spawn failures. */
 export function openUrlInBrowser(url: string, reporter?: LoginReporter): void {
   // Only provider-issued https URLs are ever candidates; refuse anything else
   // rather than handing an untrusted string to the shell.
   if (!url.startsWith('https://')) {
-    reporter?.line(`dsh-codex-oauth: refusing to open non-https URL`)
+    reporter?.line('dsh-codex-oauth: refusing to open non-https URL')
     return
   }
   // Embedders supply their own opener; standalone callers spawn the OS one.
   if (reporter?.openUrl !== undefined) {
-    reporter.openUrl(url)
+    try {
+      reporter.openUrl(url)
+    } catch (error: unknown) {
+      reportOpenFailure(reporter, error)
+    }
     return
   }
   const command = process.platform === 'darwin'
@@ -60,7 +70,13 @@ export function openUrlInBrowser(url: string, reporter?: LoginReporter): void {
       ? 'cmd'
       : 'xdg-open'
   const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url]
-  spawn(command, args, { stdio: 'ignore', detached: true }).unref()
+  try {
+    const child = spawn(command, args, { stdio: 'ignore', detached: true })
+    child.once('error', (error: Error) => { reportOpenFailure(reporter, error) })
+    child.unref()
+  } catch (error: unknown) {
+    reportOpenFailure(reporter, error)
+  }
 }
 
 /**
@@ -106,7 +122,8 @@ function notify(event: AuthEvent, reporter: LoginReporter, openBrowser: boolean)
  * in a single-shot command plane can collect a pasted code interactively. The
  * callback server wins when the user completes the browser login; a prompt
  * whose signal fires without a callback resolves empty and the flow fails
- * with its own error, which the caller reports.
+ * with its own error. Cancelling the whole login rejects the pending prompt so
+ * pi-ai can close its callback server instead of leaving detached work behind.
  *
  * @param options - store, method, and reporter for this login.
  * @returns the credential, for the caller to summarize.
@@ -124,9 +141,34 @@ export async function login(options: LoginOptions): Promise<void> {
         case 'select':
           return answerMethodPrompt(prompt, method)
         case 'manual_code':
-          await new Promise<void>(resolve => {
-            if (prompt.signal === undefined) return
-            prompt.signal.addEventListener('abort', () => resolve(), { once: true })
+          await new Promise<void>((resolve, reject) => {
+            if (prompt.signal === undefined) {
+              reject(new Error('dsh-codex-oauth: browser login supplied no callback-completion signal'))
+              return
+            }
+            const cleanup = (): void => {
+              prompt.signal?.removeEventListener('abort', onPromptAbort)
+              signal?.removeEventListener('abort', onLoginAbort)
+            }
+            const onPromptAbort = (): void => {
+              cleanup()
+              resolve()
+            }
+            const onLoginAbort = (): void => {
+              cleanup()
+              const reason: unknown = signal?.reason
+              reject(reason instanceof Error ? reason : new Error('dsh-codex-oauth: login cancelled'))
+            }
+            if (signal?.aborted) {
+              onLoginAbort()
+              return
+            }
+            if (prompt.signal.aborted) {
+              onPromptAbort()
+              return
+            }
+            prompt.signal.addEventListener('abort', onPromptAbort, { once: true })
+            signal?.addEventListener('abort', onLoginAbort, { once: true })
           })
           return ''
         default:

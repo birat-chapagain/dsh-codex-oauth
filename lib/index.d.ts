@@ -15,6 +15,8 @@ import Schema from '@deepseek-ai/schemastery';
 export declare const name = "dsh-codex-oauth";
 /** The LLM seam is the one required service; the adapter works in every composition. */
 export declare const inject: string[];
+/** Default maximum interval without a Codex stream event while a read is pending. */
+export declare const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300000;
 export interface Config {
     /** Provider route this adapter registers (the id models and sessions name). */
     provider: string;
@@ -29,6 +31,8 @@ export interface Config {
     transport: 'sse' | 'websocket' | 'websocket-cached' | 'auto';
     /** Prompt-cache retention preference for session-cached Codex requests. */
     cacheRetention: 'none' | 'short' | 'long';
+    /** Maximum interval with no provider stream event while a read is pending. */
+    streamIdleTimeoutMs: number;
 }
 export declare const Config: Schema<Config>;
 export declare function apply(ctx: Context, config: Config): void;

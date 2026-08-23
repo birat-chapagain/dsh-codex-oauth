@@ -17,7 +17,11 @@ let models: ReturnType<typeof createModels>
 let captured: CapturedStream[]
 let adapter: CodexAdapter
 
-const STREAM_OPTIONS = { transport: 'auto' as const, cacheRetention: 'long' as const }
+const STREAM_OPTIONS = {
+  transport: 'auto' as const,
+  cacheRetention: 'long' as const,
+  streamIdleTimeoutMs: 1_000,
+}
 
 function firstModelId(): string {
   const [model] = models.getModels(CODEX_PROVIDER_ID)
@@ -68,6 +72,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.restoreAllMocks()
 })
 
@@ -90,6 +95,7 @@ describe('CodexAdapter provider surface', () => {
     expect(listed.length).toBeGreaterThan(0)
     expect(listed[0]!.provider).toBe('codex')
     expect(listed.every(model => model.id.length > 0 && model.name.length > 0)).toBe(true)
+    expect(listed.map(model => model.inputModalities)).toEqual(listed.map(() => ['text']))
   })
 
   it('resolves one model with context and reasoning metadata', async () => {
@@ -97,6 +103,7 @@ describe('CodexAdapter provider surface', () => {
     expect(resolved.provider).toBe('codex')
     expect(resolved.id).toBe(firstModelId())
     expect(resolved.context?.contextWindow).toBeGreaterThan(0)
+    expect(resolved.inputModalities).toEqual(['text'])
     const [model] = models.getModels(CODEX_PROVIDER_ID)
     const expectedLevels = getSupportedThinkingLevels(model!)
     if (expectedLevels.length > 0) {
@@ -182,5 +189,86 @@ describe('CodexAdapter.stream', () => {
     const iterator = adapter.stream(request({ model: 'no-such-model' }))
     await expect(iterator[Symbol.asyncIterator]().next()).rejects.toMatchObject({ code: 'UNKNOWN_MODEL' })
     expect(captured).toHaveLength(0)
+  })
+
+  it('aborts and closes the provider stream when its consumer stops early', async () => {
+    let providerClosed = false
+    ;(models as unknown as {
+      streamSimple: (model: Model<Api>, context: PiContext, options?: SimpleStreamOptions) => AsyncIterable<AssistantMessageEvent>
+    }).streamSimple = (model, context, options) => {
+      captured.push({ model, context, options })
+      return (async function* () {
+        try {
+          yield { type: 'text_start', contentIndex: 0, partial: {} as never }
+          await new Promise<void>(() => {})
+        } finally {
+          providerClosed = true
+        }
+      })()
+    }
+
+    const iterator = adapter.stream(request())[Symbol.asyncIterator]()
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: { type: 'block-start', blockType: 'text' },
+      done: false,
+    })
+    const providerSignal = captured[0]!.options?.signal
+    expect(providerSignal?.aborted).toBe(false)
+
+    await iterator.return?.(undefined)
+
+    expect(providerClosed).toBe(true)
+    expect(providerSignal?.aborted).toBe(true)
+  })
+
+  it('turns provider stream idleness into a TIMEOUT failure', async () => {
+    vi.useFakeTimers()
+    adapter = new CodexAdapter(models, 'codex', { ...STREAM_OPTIONS, streamIdleTimeoutMs: 20 })
+    ;(models as unknown as {
+      streamSimple: (model: Model<Api>, context: PiContext, options?: SimpleStreamOptions) => AsyncIterable<AssistantMessageEvent>
+    }).streamSimple = (model, context, options) => {
+      captured.push({ model, context, options })
+      return (async function* () {
+        const signal = options?.signal
+        if (signal === undefined) throw new Error('test stream received no signal')
+        await new Promise<void>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      })()
+    }
+
+    const iterator = adapter.stream(request())[Symbol.asyncIterator]()
+    const next = iterator.next()
+    const rejected = expect(next).rejects.toMatchObject({ code: 'TIMEOUT' })
+    await vi.advanceTimersByTimeAsync(20)
+    await rejected
+    expect(captured[0]!.options?.signal?.aborted).toBe(true)
+  })
+
+  it('maps caller cancellation to ABORTED and stops the provider signal', async () => {
+    const controller = new AbortController()
+    let markReady: () => void = () => {}
+    const ready = new Promise<void>(resolve => { markReady = resolve })
+    ;(models as unknown as {
+      streamSimple: (model: Model<Api>, context: PiContext, options?: SimpleStreamOptions) => AsyncIterable<AssistantMessageEvent>
+    }).streamSimple = (model, context, options) => {
+      captured.push({ model, context, options })
+      markReady()
+      return (async function* () {
+        const signal = options?.signal
+        if (signal === undefined) throw new Error('test stream received no signal')
+        await new Promise<void>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      })()
+    }
+
+    const iterator = adapter.stream(request({ signal: controller.signal }))[Symbol.asyncIterator]()
+    const next = iterator.next()
+    await ready
+    controller.abort(new Error('cancelled by caller'))
+
+    await expect(next).rejects.toMatchObject({ code: 'ABORTED' })
+    expect(captured[0]!.options?.signal?.aborted).toBe(true)
   })
 })
