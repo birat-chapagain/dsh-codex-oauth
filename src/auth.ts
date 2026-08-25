@@ -47,6 +47,15 @@ function reportOpenFailure(reporter: LoginReporter | undefined, error: unknown):
   reporter?.line(`dsh-codex-oauth: could not open the browser automatically: ${detail}`)
 }
 
+/** Build a shell-free browser launch command so URL query separators stay intact. */
+export function browserLaunchCommand(url: string, platform = process.platform): { command: string, args: string[] } {
+  if (platform === 'darwin') return { command: 'open', args: [url] }
+  if (platform === 'win32') {
+    return { command: 'rundll32.exe', args: ['url.dll,FileProtocolHandler', url] }
+  }
+  return { command: 'xdg-open', args: [url] }
+}
+
 /** Open `url` in the desktop browser, containing both synchronous and emitted spawn failures. */
 export function openUrlInBrowser(url: string, reporter?: LoginReporter): void {
   // Only provider-issued https URLs are ever candidates; refuse anything else
@@ -64,12 +73,9 @@ export function openUrlInBrowser(url: string, reporter?: LoginReporter): void {
     }
     return
   }
-  const command = process.platform === 'darwin'
-    ? 'open'
-    : process.platform === 'win32'
-      ? 'cmd'
-      : 'xdg-open'
-  const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url]
+  // Do not use `cmd /c start` on Windows: cmd treats each `&` in an OAuth
+  // query string as a command separator and opens only the first parameter.
+  const { command, args } = browserLaunchCommand(url)
   try {
     const child = spawn(command, args, { stdio: 'ignore', detached: true })
     child.once('error', (error: Error) => { reportOpenFailure(reporter, error) })

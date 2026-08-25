@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AuthInteraction, AuthPrompt } from '@earendil-works/pi-ai'
 import { FileCredentialStore } from '../src/store.js'
-import { answerMethodPrompt, login, logout, openUrlInBrowser, status } from '../src/auth.js'
+import { answerMethodPrompt, browserLaunchCommand, login, logout, openUrlInBrowser, status } from '../src/auth.js'
 
 const fakeSpawn = vi.hoisted(() => vi.fn())
 const fakeLogin = vi.hoisted(() => vi.fn())
@@ -58,6 +58,16 @@ describe('answerMethodPrompt', () => {
       options: [{ id: 'a', label: 'Method A' }],
     }
     expect(answerMethodPrompt(prompt, 'device')).toBe('a')
+  })
+})
+
+describe('browserLaunchCommand', () => {
+  it('preserves the complete OAuth URL as one argument on Windows', () => {
+    const url = 'https://auth.openai.com/oauth/authorize?response_type=code&client_id=test&state=abc'
+    expect(browserLaunchCommand(url, 'win32')).toEqual({
+      command: 'rundll32.exe',
+      args: ['url.dll,FileProtocolHandler', url],
+    })
   })
 })
 

@@ -32,6 +32,11 @@ export interface LoginOptions {
     signal?: AbortSignal;
     reporter: LoginReporter;
 }
+/** Build a shell-free browser launch command so URL query separators stay intact. */
+export declare function browserLaunchCommand(url: string, platform?: NodeJS.Platform): {
+    command: string;
+    args: string[];
+};
 /** Open `url` in the desktop browser, containing both synchronous and emitted spawn failures. */
 export declare function openUrlInBrowser(url: string, reporter?: LoginReporter): void;
 /**
