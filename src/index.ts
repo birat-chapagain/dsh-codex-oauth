@@ -18,6 +18,7 @@ import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-code
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { CodexAdapter } from './adapter.js'
+import type { CodexAttachmentStore } from './adapter.js'
 import { codexCommand } from './command.js'
 import { FileCredentialStore } from './store.js'
 
@@ -66,7 +67,7 @@ export function apply(ctx: Context, config: Config): void {
     transport: config.transport,
     cacheRetention: config.cacheRetention,
     streamIdleTimeoutMs: config.streamIdleTimeoutMs,
-  })
+  }, () => ctx.get('attachments') as CodexAttachmentStore | undefined)
 
   // Registrations are effects: HMR and fiber teardown unwind both.
   ctx.effect(() => ctx.llm.registerAdapter([config.provider], adapter))

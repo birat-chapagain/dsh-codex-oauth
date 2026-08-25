@@ -2,7 +2,7 @@
  * Harness request/stream vocabulary conversion for the Codex adapter.
  *
  * The request half projects `GenerateOptions` history into pi-ai's `Context`
- * (text-only: image blocks are refused before conversion), treating every
+ * (including durable user image attachments), treating every
  * historical assistant message as provider-neutral content. The stream half
  * translates pi-ai assistant events into harness `StreamChunk`s.
  *
@@ -26,7 +26,9 @@ import type {
   AssistantMessage,
   AssistantMessageEvent,
   Context as PiContext,
+  ImageContent,
   Message as PiMessage,
+  TextContent,
   Tool as PiTool,
   Usage as PiUsage,
 } from '@earendil-works/pi-ai'
@@ -70,6 +72,48 @@ function toolResultText(blocks: readonly ContentBlock[]): string {
   return blocks.map(block => block.type === 'text'
     ? block.text
     : block.type === 'tool-result' ? toolResultText(block.content) : '').join('')
+}
+
+type ImageBlock = Extract<ContentBlock, { type: 'image' }>
+
+/** Structural attachment reader supplied by the Harness attachment service. */
+export interface CodexAttachmentReader {
+  readImageRequest(
+    ref: ImageBlock['attachment'],
+    policy: { maxPixels: number, maxBytes: number },
+    signal?: AbortSignal,
+  ): Promise<{ data: Uint8Array, mediaType: string }>
+}
+
+async function imageAwareContent(
+  blocks: readonly ContentBlock[],
+  images: ReadonlyMap<string, { data: Uint8Array, mediaType: string }>,
+): Promise<string | (TextContent | ImageContent)[]> {
+  const content: (TextContent | ImageContent)[] = []
+  for (const block of blocks) {
+    if (block.type === 'text') {
+      if (block.text.length > 0) content.push({ type: 'text', text: block.text })
+    } else if (block.type === 'image') {
+      const image = images.get(String(block.attachment.attachmentId))
+      if (image === undefined) throw new LlmError('Codex image attachment could not be resolved', 'UNSUPPORTED_CONTENT')
+      content.push({ type: 'image', data: Buffer.from(image.data).toString('base64'), mimeType: image.mediaType })
+    } else if (block.type === 'tool-result') {
+      const nested = await imageAwareContent(block.content, images)
+      if (typeof nested === 'string') {
+        if (nested.length > 0) content.push({ type: 'text', text: nested })
+      } else content.push(...nested)
+    }
+  }
+  return content.every(block => block.type === 'text')
+    ? content.map(block => block.type === 'text' ? block.text : '').join('')
+    : content
+}
+
+function collectImageBlocks(blocks: readonly ContentBlock[], images: Map<string, ImageBlock>): void {
+  for (const block of blocks) {
+    if (block.type === 'image') images.set(String(block.attachment.attachmentId), block)
+    else if (block.type === 'tool-result') collectImageBlocks(block.content, images)
+  }
 }
 
 /**
@@ -157,6 +201,63 @@ export function toCodexContext(options: GenerateOptions): PiContext {
         toolCallId: result.toolCallId,
         toolName: toolNames.get(result.toolCallId) ?? 'unknown',
         content: [{ type: 'text', text: toolResultText(result.content) || '(no output)' }],
+        isError: result.isError ?? false,
+        timestamp: 0,
+      })
+    }
+  }
+  const tools = toolsOf(options)
+  return {
+    ...options.system !== undefined ? { systemPrompt: options.system } : {},
+    messages,
+    ...tools === undefined ? {} : { tools },
+  }
+}
+
+/** Resolve durable image references and convert them into pi-ai inline image blocks. */
+export async function toCodexContextWithImages(
+  options: GenerateOptions,
+  attachments: CodexAttachmentReader,
+  policy: { maxPixels: number, maxBytes: number },
+): Promise<PiContext> {
+  const imageBlocks = new Map<string, ImageBlock>()
+  for (const message of options.messages) {
+    if (message.role !== 'user' && contentHasImage(message.content)) {
+      throw new LlmError(`Codex cannot represent an image in an in-history ${message.role} message`, 'UNSUPPORTED_CONTENT')
+    }
+    collectImageBlocks(message.content, imageBlocks)
+  }
+  const prepared = await Promise.all([...imageBlocks.entries()].map(async ([id, block]) => [
+    id,
+    await attachments.readImageRequest(block.attachment, policy, options.signal),
+  ] as const))
+  const images = new Map(prepared)
+  const toolNames = new Map<CallId, string>()
+  const messages: PiMessage[] = []
+  for (const message of options.messages) {
+    if (message.role === 'system') {
+      messages.push({ role: 'user', content: flattenText(message), timestamp: 0 })
+      continue
+    }
+    if (message.role === 'assistant') {
+      const assistant = foreignAssistant(message)
+      for (const block of assistant.content) if (block.type === 'toolCall') toolNames.set(CallId(block.id), block.name)
+      messages.push(assistant)
+      continue
+    }
+    const regular = message.content.filter(block => block.type !== 'tool-result')
+    const content = await imageAwareContent(regular, images)
+    const results = message.content.filter((block): block is Extract<ContentBlock, { type: 'tool-result' }> => block.type === 'tool-result')
+    if (content.length > 0 || results.length === 0) messages.push({ role: 'user', content, timestamp: 0 })
+    for (const result of results) {
+      const resultContent = await imageAwareContent(result.content, images)
+      messages.push({
+        role: 'toolResult',
+        toolCallId: result.toolCallId,
+        toolName: toolNames.get(result.toolCallId) ?? 'unknown',
+        content: typeof resultContent === 'string'
+          ? [{ type: 'text', text: resultContent || '(no output)' }]
+          : resultContent,
         isError: result.isError ?? false,
         timestamp: 0,
       })

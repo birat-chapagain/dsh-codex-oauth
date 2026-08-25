@@ -26,7 +26,7 @@ import type {
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import { CODEX_PROVIDER_ID } from './auth.js'
-import { toCodexContext, toStreamChunks } from './convert.js'
+import { toCodexContext, toCodexContextWithImages, toStreamChunks } from './convert.js'
 
 /** Stream transport knobs shared by every model on the route. */
 export interface CodexStreamOptions {
@@ -35,6 +35,17 @@ export interface CodexStreamOptions {
   /** Maximum interval with no provider stream event while a read is pending. */
   streamIdleTimeoutMs: number
 }
+
+/** Minimal attachment seam consumed by the adapter without owning its storage implementation. */
+export interface CodexAttachmentStore {
+  readImageRequest(
+    ref: Extract<GenerateOptions['messages'][number]['content'][number], { type: 'image' }>['attachment'],
+    policy: { maxPixels: number, maxBytes: number },
+    signal?: AbortSignal,
+  ): Promise<{ data: Uint8Array, mediaType: string }>
+}
+
+const CODEX_IMAGE_POLICY = { maxPixels: 2048 * 2048, maxBytes: 1024 * 1024 } as const
 
 /**
  * Validate an explicit reasoning effort against the exact model, mirroring
@@ -65,6 +76,7 @@ export class CodexAdapter extends LlmAdapter {
     private readonly models: Models,
     private readonly provider: string,
     private readonly streamOptions: CodexStreamOptions,
+    private readonly resolveAttachments?: () => CodexAttachmentStore | undefined,
   ) {
     super()
   }
@@ -78,7 +90,7 @@ export class CodexAdapter extends LlmAdapter {
       provider,
       id: model.id,
       name: model.name,
-      inputModalities: ['text' as const],
+      inputModalities: [...model.input],
     })))
   }
 
@@ -93,7 +105,7 @@ export class CodexAdapter extends LlmAdapter {
         provider,
         id: model,
         name: resolved.name,
-        inputModalities: ['text' as const],
+        inputModalities: [...resolved.input],
         context: { contextWindow: resolved.contextWindow },
         ...levels.length === 0 ? {} : {
           reasoning: {
@@ -116,8 +128,13 @@ export class CodexAdapter extends LlmAdapter {
     if (model === undefined) {
       throw new LlmError(`OpenAI Codex has no configured model "${options.model}"`, 'UNKNOWN_MODEL')
     }
-    if (options.messages.some(message => contentHasImage(message.content))) {
-      throw new LlmError('dsh-codex-oauth does not support image input', 'UNSUPPORTED_CONTENT')
+    const containsImage = options.messages.some(message => contentHasImage(message.content))
+    if (containsImage && !model.input.includes('image')) {
+      throw new LlmError(`OpenAI Codex model "${model.id}" does not support image input`, 'UNSUPPORTED_CONTENT')
+    }
+    const attachments = containsImage ? this.resolveAttachments?.() : undefined
+    if (containsImage && attachments === undefined) {
+      throw new LlmError('Codex image input requires the durable attachment service', 'UNSUPPORTED_CONTENT')
     }
     const reasoning = resolveReasoningLevel(model, options.reasoningEffort)
     const consumer = new AbortController()
@@ -128,7 +145,9 @@ export class CodexAdapter extends LlmAdapter {
     const watchdog = idleWatchdog(upstream, streamIdleTimeoutMs, 'LLM_STREAM_IDLE_TIMEOUT')
 
     try {
-      const context = toCodexContext(options)
+      const context = attachments === undefined
+        ? toCodexContext(options)
+        : await toCodexContextWithImages({ ...options, signal: watchdog.signal }, attachments, CODEX_IMAGE_POLICY)
       const events = this.models.streamSimple(model, context, {
         transport: this.streamOptions.transport,
         cacheRetention: this.streamOptions.cacheRetention,

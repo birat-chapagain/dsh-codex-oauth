@@ -29,6 +29,12 @@ function firstModelId(): string {
   return model.id
 }
 
+function firstVisionModelId(): string {
+  const model = models.getModels(CODEX_PROVIDER_ID).find(candidate => candidate.input.includes('image'))
+  if (model === undefined) throw new Error('no vision-capable Codex model in catalog')
+  return model.id
+}
+
 async function * terminalEventStream(): AsyncIterable<AssistantMessageEvent> {
   const [model] = models.getModels(CODEX_PROVIDER_ID)
   yield {
@@ -95,7 +101,9 @@ describe('CodexAdapter provider surface', () => {
     expect(listed.length).toBeGreaterThan(0)
     expect(listed[0]!.provider).toBe('codex')
     expect(listed.every(model => model.id.length > 0 && model.name.length > 0)).toBe(true)
-    expect(listed.map(model => model.inputModalities)).toEqual(listed.map(() => ['text']))
+    expect(listed.map(model => model.inputModalities)).toEqual(
+      models.getModels(CODEX_PROVIDER_ID).map(model => model.input),
+    )
   })
 
   it('resolves one model with context and reasoning metadata', async () => {
@@ -103,8 +111,8 @@ describe('CodexAdapter provider surface', () => {
     expect(resolved.provider).toBe('codex')
     expect(resolved.id).toBe(firstModelId())
     expect(resolved.context?.contextWindow).toBeGreaterThan(0)
-    expect(resolved.inputModalities).toEqual(['text'])
     const [model] = models.getModels(CODEX_PROVIDER_ID)
+    expect(resolved.inputModalities).toEqual(model!.input)
     const expectedLevels = getSupportedThinkingLevels(model!)
     if (expectedLevels.length > 0) {
       expect(resolved.reasoning?.efforts.map(effort => effort.id)).toEqual(expectedLevels)
@@ -148,17 +156,54 @@ describe('CodexAdapter.stream', () => {
     expect(captured).toHaveLength(0)
   })
 
-  it('refuses image content before provider I/O', async () => {
+  it('requires the durable attachment service for a vision model', async () => {
     const options = request({
+      model: firstVisionModelId(),
       messages: [{
         role: 'user',
-        content: [{ type: 'image', attachment: 'att-1' }],
+        content: [{ type: 'image', attachment: {
+          attachmentId: `sha256:${'a'.repeat(64)}`,
+          mediaType: 'image/png', bytes: 3, width: 1, height: 1,
+        } }],
         source: { kind: 'user' },
       }] as never,
     })
     const iterator = adapter.stream(options)
     await expect(iterator[Symbol.asyncIterator]().next()).rejects.toMatchObject({ code: 'UNSUPPORTED_CONTENT' })
     expect(captured).toHaveLength(0)
+  })
+
+  it('advertises image input for GPT-5.6 Sol', async () => {
+    const resolved = await adapter.resolveModel('codex', 'gpt-5.6-sol')
+    expect(resolved.inputModalities).toContain('image')
+  })
+
+  it('streams a vision request after resolving its durable image', async () => {
+    const attachment = {
+      attachmentId: `sha256:${'b'.repeat(64)}`,
+      mediaType: 'image/png', bytes: 3, width: 1, height: 1,
+    }
+    const readImageRequest = vi.fn(async () => ({ data: Uint8Array.of(1, 2, 3), mediaType: 'image/png' }))
+    adapter = new CodexAdapter(models, 'codex', STREAM_OPTIONS, () => ({ readImageRequest }) as never)
+    const chunks = []
+    for await (const chunk of adapter.stream(request({
+      model: firstVisionModelId(),
+      messages: [{
+        role: 'user',
+        content: [{ type: 'text', text: 'describe' }, { type: 'image', attachment }],
+        source: { kind: 'user' },
+      }] as never,
+    }))) chunks.push(chunk)
+    expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+    expect(readImageRequest).toHaveBeenCalledOnce()
+    expect(captured[0]!.context.messages).toEqual([{
+      role: 'user',
+      content: [
+        { type: 'text', text: 'describe' },
+        { type: 'image', data: 'AQID', mimeType: 'image/png' },
+      ],
+      timestamp: 0,
+    }])
   })
 
   it('refuses an unsupported reasoning effort before provider I/O', async () => {
