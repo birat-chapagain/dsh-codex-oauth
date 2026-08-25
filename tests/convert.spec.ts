@@ -1,8 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { AssistantMessage, AssistantMessageEvent } from '@earendil-works/pi-ai'
-import { mapStopReason, mapUsage, toCodexContext, toStreamChunks } from '../src/convert.js'
+import { mapStopReason, mapUsage, toCodexContext, toCodexContextWithImages, toStreamChunks } from '../src/convert.js'
 
 function usage(overrides: Partial<AssistantMessage['usage']> = {}): AssistantMessage['usage'] {
   return {
@@ -97,17 +97,42 @@ describe('toCodexContext', () => {
     expect(context.tools).toEqual([{ name: 'bash', description: 'run a command', parameters: tools[0]!.parameters }])
   })
 
-  it('rejects image content before conversion', () => {
+  it('resolves a durable image into a pi-ai inline image block', async () => {
+    const attachment = {
+      attachmentId: `sha256:${'a'.repeat(64)}`,
+      mediaType: 'image/png',
+      bytes: 3,
+      width: 1,
+      height: 1,
+    }
     const options = {
       provider: 'codex',
-      model: 'gpt-5.4-codex',
+      model: 'gpt-5.6-sol',
       messages: [{
         role: 'user' as const,
-        content: [{ type: 'image' as const, attachment: 'att-1' }],
+        content: [{ type: 'text' as const, text: 'describe' }, { type: 'image' as const, attachment }],
         source: { kind: 'user' as const },
       }],
     } as unknown as GenerateOptions
-    expect(() => toCodexContext(options)).toThrow(/image input/)
+    const readImageRequest = vi.fn(async () => ({ data: Uint8Array.of(1, 2, 3), mediaType: 'image/png' }))
+    const context = await toCodexContextWithImages(
+      options,
+      { readImageRequest } as never,
+      { maxPixels: 2048 * 2048, maxBytes: 1024 * 1024 },
+    )
+    expect(readImageRequest).toHaveBeenCalledWith(
+      attachment,
+      { maxPixels: 2048 * 2048, maxBytes: 1024 * 1024 },
+      undefined,
+    )
+    expect(context.messages).toEqual([{
+      role: 'user',
+      content: [
+        { type: 'text', text: 'describe' },
+        { type: 'image', data: 'AQID', mimeType: 'image/png' },
+      ],
+      timestamp: 0,
+    }])
   })
 })
 
